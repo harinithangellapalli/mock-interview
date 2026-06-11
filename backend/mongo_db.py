@@ -17,6 +17,7 @@ answers_collection = db["answers"]
 admins_collection = db["admins"]
 interview_sessions_collection = db["interview_sessions"]
 plans_collection = db["plans"]
+audit_logs_collection = db["audit_logs"]
 
 # Setup unique indexes
 candidates_collection.create_index("name", unique=True)
@@ -25,5 +26,6 @@ interview_sessions_collection.create_index("link_id", unique=True)
 answers_collection.create_index([("interview_id", 1), ("question_id", 1)], unique=True)
 interviews_collection.create_index("id", unique=True)
 plans_collection.create_index("plan_name", unique=True)
+audit_logs_collection.create_index("timestamp", unique=False)
 
 print("MongoDB connected and initialized.")

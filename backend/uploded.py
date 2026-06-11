@@ -31,7 +31,7 @@ import base64
 import html
 import textwrap
 from pydantic import BaseModel
-from mongo_db import candidates_collection, interviews_collection, answers_collection, admins_collection, interview_sessions_collection, plans_collection
+from mongo_db import candidates_collection, interviews_collection, answers_collection, admins_collection, interview_sessions_collection, plans_collection, audit_logs_collection
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 from reportlab.lib.utils import simpleSplit
@@ -50,6 +50,7 @@ cloudinary.config(
 )
 
 CLOUDINARY_CLEANUP_STARTED = False
+SERVER_START_TIME = None
 RECORDING_RETENTION_DAYS = max(3, int(os.getenv("RECORDING_RETENTION_DAYS", "3")))
 
 def cloudinary_cleanup_loop():
@@ -338,7 +339,8 @@ async def get_last_error():
 
 @app.on_event("startup")
 def startup_event():
-    global CLOUDINARY_CLEANUP_STARTED
+    global CLOUDINARY_CLEANUP_STARTED, SERVER_START_TIME
+    SERVER_START_TIME = datetime.now(timezone.utc)
     if not CLOUDINARY_CLEANUP_STARTED:
         import threading
         threading.Thread(target=cloudinary_cleanup_loop, daemon=True).start()
@@ -5047,6 +5049,20 @@ def require_master_user(master_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=401, detail="Unauthorized")
     return master
 
+def log_audit(master_id: str, action: str, target_id: str = "", target_name: str = "", details: dict = None):
+    """Log a master admin action to the audit trail."""
+    try:
+        audit_logs_collection.insert_one({
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "master_id": master_id,
+            "action": action,
+            "target_id": target_id,
+            "target_name": target_name,
+            "details": details or {},
+        })
+    except Exception as e:
+        print(f"⚠️ [Audit] Failed to log action '{action}': {e}")
+
 @app.post("/master/login")
 async def master_login(data: AdminLogin):
     user = admins_collection.find_one({"username": data.username, "role": "master"})
@@ -5127,7 +5143,8 @@ async def create_tenant(master_id: str, data: TenantCreate):
         "created_at": start.isoformat()
     }
     
-    admins_collection.insert_one(new_tenant)
+    result = admins_collection.insert_one(new_tenant)
+    log_audit(master_id, "create_tenant", str(result.inserted_id), data.username, {"plan": data.subscription_plan, "email": data.email})
     return {"status": "success", "message": "Tenant created successfully"}
 
 @app.put("/master/tenants/{tenant_id}")
@@ -5155,6 +5172,7 @@ async def update_tenant(master_id: str, tenant_id: str, data: TenantUpdate):
             update_fields["subscription_expiry"] = (now + timedelta(days=data.add_days)).isoformat()
             
     admins_collection.update_one({"_id": ObjectId(tenant_id)}, {"$set": update_fields})
+    log_audit(master_id, "update_tenant", tenant_id, tenant.get("username", ""), {"plan": data.subscription_plan, "add_days": data.add_days})
     return {"status": "success", "message": "Tenant updated successfully"}
 
 @app.post("/master/tenants/{tenant_id}/login")
@@ -5167,6 +5185,8 @@ async def set_tenant_login(master_id: str, tenant_id: str, payload: Dict[str, bo
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Tenant not found")
+    tenant = admins_collection.find_one({"_id": ObjectId(tenant_id)})
+    log_audit(master_id, "toggle_login", tenant_id, tenant.get("username", "") if tenant else "", {"login_enabled": enabled})
     return {"status": "success", "message": "Tenant login updated", "login_enabled": enabled}
 
 @app.delete("/master/tenants/{tenant_id}")
@@ -5183,6 +5203,7 @@ async def delete_tenant(master_id: str, tenant_id: str):
         answers_collection.delete_many({"interview_id": interview_id})
 
     interview_sessions_collection.delete_many({"created_by": tenant_id})
+    log_audit(master_id, "delete_tenant", tenant_id, tenant.get("username", ""), {"sessions_deleted": len(sessions)})
     admins_collection.delete_one({"_id": ObjectId(tenant_id)})
     return {
         "status": "success",
@@ -5835,6 +5856,312 @@ async def toggle_admin_login(master_id: str, admin_id: str):
         {"$set": {"login_enabled": not current}}
     )
     return {"status": "success", "login_enabled": not current}
+
+
+# --------------------------------------------------------------------------------
+# MASTER: REVENUE & PAYMENT ANALYTICS
+# --------------------------------------------------------------------------------
+
+@app.get("/master/revenue")
+async def get_master_revenue(master_id: str):
+    """Master-only: Get revenue stats and payment transaction history."""
+    require_master_user(master_id)
+    
+    all_admins = list(admins_collection.find({"role": {"$ne": "master"}}))
+    now = datetime.now(timezone.utc)
+    
+    total_revenue = 0
+    monthly_revenue = {}
+    transactions = []
+    total_paid = 0
+    total_trial = 0
+    
+    for a in all_admins:
+        is_paid = a.get("is_paid", False)
+        amount = int(a.get("amount_paid", 0))
+        
+        if is_paid and amount > 0:
+            total_revenue += amount
+            total_paid += 1
+            
+            # Group by month
+            payment_date = a.get("payment_verified_at") or a.get("created_at", "")
+            if payment_date:
+                try:
+                    dt = datetime.fromisoformat(payment_date)
+                    month_key = dt.strftime("%Y-%m")
+                    monthly_revenue[month_key] = monthly_revenue.get(month_key, 0) + amount
+                except Exception:
+                    pass
+            
+            transactions.append({
+                "admin_email": a.get("email", ""),
+                "admin_name": a.get("name", a.get("username", "")),
+                "plan": a.get("subscription_plan", ""),
+                "amount": amount,
+                "provider": a.get("payment_provider", "—"),
+                "status": a.get("payment_status", "unknown"),
+                "date": a.get("payment_verified_at", a.get("created_at", "")),
+            })
+        else:
+            total_trial += 1
+    
+    # Calculate current month revenue
+    current_month_key = now.strftime("%Y-%m")
+    this_month_revenue = monthly_revenue.get(current_month_key, 0)
+    
+    # Conversion rate
+    total_admins = len(all_admins)
+    conversion_rate = round((total_paid / total_admins * 100), 1) if total_admins > 0 else 0
+    
+    # Sort transactions by date descending
+    transactions.sort(key=lambda x: x.get("date", ""), reverse=True)
+    
+    # Sort monthly breakdown
+    sorted_months = sorted(monthly_revenue.items())
+    
+    return {
+        "status": "success",
+        "stats": {
+            "total_revenue": total_revenue,
+            "this_month_revenue": this_month_revenue,
+            "total_paid_users": total_paid,
+            "total_trial_users": total_trial,
+            "conversion_rate": conversion_rate,
+        },
+        "monthly_breakdown": [{"month": m, "revenue": r} for m, r in sorted_months],
+        "transactions": transactions[:100],  # Cap at 100
+    }
+
+# --------------------------------------------------------------------------------
+# MASTER: AUDIT LOG
+# --------------------------------------------------------------------------------
+
+@app.get("/master/audit-log")
+async def get_audit_log(master_id: str, limit: int = 50):
+    """Master-only: Retrieve the audit trail of master admin actions."""
+    require_master_user(master_id)
+    
+    logs = list(audit_logs_collection.find({}).sort("timestamp", -1).limit(min(limit, 200)))
+    result = []
+    for log_entry in logs:
+        result.append({
+            "id": str(log_entry["_id"]),
+            "timestamp": log_entry.get("timestamp", ""),
+            "master_id": log_entry.get("master_id", ""),
+            "action": log_entry.get("action", ""),
+            "target_id": log_entry.get("target_id", ""),
+            "target_name": log_entry.get("target_name", ""),
+            "details": log_entry.get("details", {}),
+        })
+    
+    return {"status": "success", "data": result}
+
+# --------------------------------------------------------------------------------
+# MASTER: SYSTEM HEALTH
+# --------------------------------------------------------------------------------
+
+@app.get("/master/health")
+async def get_master_health(master_id: str):
+    """Master-only: Get system health metrics."""
+    require_master_user(master_id)
+    
+    now = datetime.now(timezone.utc)
+    
+    # Server uptime
+    uptime_str = "unknown"
+    if SERVER_START_TIME:
+        delta = now - SERVER_START_TIME
+        days = delta.days
+        hours, remainder = divmod(delta.seconds, 3600)
+        minutes, _ = divmod(remainder, 60)
+        uptime_str = f"{days}d {hours}h {minutes}m"
+    
+    # MongoDB health check
+    mongo_status = "connected"
+    mongo_latency_ms = 0
+    try:
+        from mongo_db import client as mongo_client
+        start_t = time.time()
+        mongo_client.admin.command('ping')
+        mongo_latency_ms = round((time.time() - start_t) * 1000, 1)
+    except Exception as e:
+        mongo_status = f"error: {str(e)}"
+        mongo_latency_ms = -1
+    
+    # AI provider status
+    ai_status = "unknown"
+    ai_details = ""
+    try:
+        from ai_client import _QUOTA_EXHAUSTED_UNTIL, PROVIDER
+        if _QUOTA_EXHAUSTED_UNTIL and datetime.now() < _QUOTA_EXHAUSTED_UNTIL:
+            remaining = (_QUOTA_EXHAUSTED_UNTIL - datetime.now()).seconds // 60
+            ai_status = "fallback"
+            ai_details = f"HuggingFace (cooldown {remaining}min left)"
+        else:
+            ai_status = "primary"
+            ai_details = f"{PROVIDER} (online)"
+    except Exception:
+        ai_status = "unknown"
+        ai_details = "Could not read AI client state"
+    
+    # Interview counts
+    total_interviews = interviews_collection.count_documents({})
+    active_sessions = interview_sessions_collection.count_documents({"status": "started"})
+    pending_sessions = interview_sessions_collection.count_documents({"status": "pending"})
+    completed_sessions = interview_sessions_collection.count_documents({"status": "completed"})
+    total_admins = admins_collection.count_documents({"role": {"$ne": "master"}})
+    
+    return {
+        "status": "success",
+        "health": {
+            "server": {
+                "status": "online",
+                "uptime": uptime_str,
+                "started_at": SERVER_START_TIME.isoformat() if SERVER_START_TIME else "",
+            },
+            "database": {
+                "status": mongo_status,
+                "latency_ms": mongo_latency_ms,
+            },
+            "ai_provider": {
+                "status": ai_status,
+                "details": ai_details,
+            },
+            "platform": {
+                "total_interviews": total_interviews,
+                "active_sessions": active_sessions,
+                "pending_sessions": pending_sessions,
+                "completed_sessions": completed_sessions,
+                "total_admins": total_admins,
+            }
+        }
+    }
+
+# --------------------------------------------------------------------------------
+# MASTER: NOTIFICATIONS
+# --------------------------------------------------------------------------------
+
+@app.get("/master/notifications")
+async def get_master_notifications(master_id: str):
+    """Master-only: Generate notifications from recent platform events."""
+    require_master_user(master_id)
+    
+    now = datetime.now(timezone.utc)
+    notifications = []
+    
+    # 1. Recent registrations (last 7 days)
+    week_ago = (now - timedelta(days=7)).isoformat()
+    recent_admins = list(admins_collection.find({
+        "role": "tenant",
+        "created_at": {"$gte": week_ago}
+    }).sort("created_at", -1).limit(10))
+    
+    for a in recent_admins:
+        plan = a.get("subscription_plan", "Trial")
+        notifications.append({
+            "type": "signup",
+            "icon": "user-plus",
+            "message": f"\"{a.get('username', a.get('name', 'Unknown'))}\" registered ({plan})",
+            "timestamp": a.get("created_at", ""),
+            "severity": "info",
+        })
+    
+    # 2. Expiring tenants (within 3 days)
+    three_days = (now + timedelta(days=3)).isoformat()
+    expiring_admins = list(admins_collection.find({
+        "role": "tenant",
+        "login_enabled": True,
+        "subscription_expiry": {"$lte": three_days, "$gte": now.isoformat()}
+    }))
+    
+    for a in expiring_admins:
+        try:
+            exp_dt = datetime.fromisoformat(a.get("subscription_expiry", ""))
+            days_left = max(0, (exp_dt - now).days)
+            notifications.append({
+                "type": "warning",
+                "icon": "exclamation-triangle",
+                "message": f"\"{a.get('username', '')}\" plan expires in {days_left} day{'s' if days_left != 1 else ''}",
+                "timestamp": a.get("subscription_expiry", ""),
+                "severity": "warning",
+            })
+        except Exception:
+            pass
+    
+    # 3. Recent payments (last 7 days)
+    recent_paid = list(admins_collection.find({
+        "is_paid": True,
+        "payment_verified_at": {"$gte": week_ago}
+    }).sort("payment_verified_at", -1).limit(5))
+    
+    for a in recent_paid:
+        amount = a.get("amount_paid", 0)
+        notifications.append({
+            "type": "payment",
+            "icon": "rupee-sign",
+            "message": f"₹{amount:,} received from \"{a.get('name', a.get('username', 'Unknown'))}\"",
+            "timestamp": a.get("payment_verified_at", ""),
+            "severity": "success",
+        })
+    
+    # 4. Recently blocked accounts
+    blocked = list(admins_collection.find({
+        "role": "tenant",
+        "login_enabled": False,
+    }).limit(5))
+    
+    for a in blocked:
+        notifications.append({
+            "type": "blocked",
+            "icon": "ban",
+            "message": f"\"{a.get('username', '')}\" login is disabled",
+            "timestamp": a.get("created_at", ""),
+            "severity": "danger",
+        })
+    
+    # Sort by timestamp descending, limit to 20
+    notifications.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
+    
+    return {
+        "status": "success",
+        "count": len(notifications[:20]),
+        "data": notifications[:20],
+    }
+
+# --------------------------------------------------------------------------------
+# MASTER: IMPERSONATE TENANT
+# --------------------------------------------------------------------------------
+
+@app.post("/master/impersonate")
+async def impersonate_tenant(master_id: str, tenant_id: str):
+    """Master-only: Get tenant credentials for impersonation session switching."""
+    require_master_user(master_id)
+    
+    tenant = admins_collection.find_one({"_id": ObjectId(tenant_id), "role": "tenant"})
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    
+    plan_context = get_admin_plan_context(tenant)
+    
+    log_audit(master_id, "impersonate", tenant_id, tenant.get("username", ""), {
+        "email": tenant.get("email", ""),
+        "plan": plan_context.get("plan_key", ""),
+    })
+    
+    return {
+        "status": "success",
+        "tenant": {
+            "id": str(tenant["_id"]),
+            "username": tenant.get("username", ""),
+            "email": tenant.get("email", ""),
+            "name": tenant.get("name", tenant.get("username", "")),
+            "role": "tenant",
+            "subscription_plan": plan_context.get("plan_key", ""),
+            "subscription_plan_label": plan_context.get("plan_label", ""),
+            "subscription_expiry": tenant.get("subscription_expiry", ""),
+        }
+    }
 
 
 if __name__ == "__main__":
