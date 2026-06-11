@@ -3125,6 +3125,11 @@ class UpdateProfileRequest(BaseModel):
     admin_id: str
     email: str
 
+class ChangePasswordRequest(BaseModel):
+    admin_id: str
+    current_password: str
+    new_password: str
+
 def hash_password(password: str) -> str:
     return hashlib.sha256(password.encode()).hexdigest()
 
@@ -3962,6 +3967,39 @@ async def update_profile(data: UpdateProfileRequest):
         from bson import ObjectId
         admins_collection.update_one({"_id": ObjectId(str(data.admin_id))}, {"$set": {"email": data.email}})
         return {"status": "success", "message": "Profile updated successfully."}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+
+@app.post("/admin/change-password")
+async def change_password(data: ChangePasswordRequest):
+    import re
+    # Enforce complexity validation: 8+ chars, 1 upper, 1 lower, 1 digit, 1 special char
+    pattern = r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,}$"
+    if not re.match(pattern, data.new_password):
+        raise HTTPException(
+            status_code=400,
+            detail="Password must be at least 8 characters long, and include at least one uppercase, one lowercase, one digit, and one special character."
+        )
+    try:
+        from bson import ObjectId
+        admin = admins_collection.find_one({"_id": ObjectId(str(data.admin_id))})
+        if not admin:
+            raise HTTPException(status_code=404, detail="Admin account not found")
+        
+        # Verify current password
+        hashed_current = hash_password(data.current_password)
+        if admin.get("password") != hashed_current:
+            raise HTTPException(status_code=400, detail="Incorrect current password")
+            
+        # Update password
+        hashed_new = hash_password(data.new_password)
+        admins_collection.update_one(
+            {"_id": ObjectId(str(data.admin_id))},
+            {"$set": {"password": hashed_new}}
+        )
+        return {"status": "success", "message": "Password updated successfully."}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error: {e}")
 

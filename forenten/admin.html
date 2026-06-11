@@ -3837,6 +3837,54 @@
 
                         <button onclick="updateProfile()" id="updateProfileBtn" class="btn-generate"
                             style="max-width: 200px;">Update Profile</button>
+
+                        <div style="margin: 2rem 0; border-top: 1px solid var(--border); max-width: 500px;"></div>
+
+                        <!-- Password Reset Section Toggle -->
+                        <div id="passwordResetTriggerSection" style="max-width: 500px;">
+                            <button onclick="togglePasswordForm(true)" id="changePasswordTriggerBtn" class="btn-generate" style="max-width: 200px; background: transparent; border: 1px solid var(--border); color: var(--text-secondary);">
+                                <i class="fas fa-lock" style="margin-right: 6px;"></i> Change Password
+                            </button>
+                        </div>
+
+                        <!-- Collapsible Password Reset Form -->
+                        <div id="passwordResetFormContainer" class="hidden" style="max-width: 500px; margin-top: 1rem;">
+                            <h4 style="margin: 0 0 1rem; color: var(--text-primary); font-size: 1rem;">Update Password</h4>
+                            
+                            <div class="dash-form-group" style="margin-bottom: 1rem;">
+                                <label class="dash-label">Current Password</label>
+                                <input type="password" id="currentPasswordInput" class="dash-input" placeholder="Enter current password">
+                            </div>
+
+                            <div class="dash-form-group" style="margin-bottom: 0.5rem;">
+                                <label class="dash-label">New Password</label>
+                                <input type="password" id="newPasswordInput" class="dash-input" placeholder="Enter new password" oninput="validatePasswordStrength()">
+                            </div>
+
+                            <!-- Live Password Complexity Checklist -->
+                            <div style="margin-bottom: 1.25rem; font-size: 0.8rem; background: rgba(0,0,0,0.1); padding: 0.8rem; border-radius: 8px; border: 1px solid var(--border);">
+                                <div style="font-weight: 700; color: var(--text-secondary); margin-bottom: 0.4rem;">Password requirements:</div>
+                                <div id="rule-length" style="color: #ef4444; margin-bottom: 0.2rem;"><i class="fas fa-times-circle" style="margin-right: 6px;"></i> At least 8 characters</div>
+                                <div id="rule-uppercase" style="color: #ef4444; margin-bottom: 0.2rem;"><i class="fas fa-times-circle" style="margin-right: 6px;"></i> At least 1 uppercase letter</div>
+                                <div id="rule-lowercase" style="color: #ef4444; margin-bottom: 0.2rem;"><i class="fas fa-times-circle" style="margin-right: 6px;"></i> At least 1 lowercase letter</div>
+                                <div id="rule-number" style="color: #ef4444; margin-bottom: 0.2rem;"><i class="fas fa-times-circle" style="margin-right: 6px;"></i> At least 1 digit</div>
+                                <div id="rule-special" style="color: #ef4444;"><i class="fas fa-times-circle" style="margin-right: 6px;"></i> At least 1 special character (@, $, !, %, *, ?, &)</div>
+                            </div>
+
+                            <div class="dash-form-group" style="margin-bottom: 1.5rem;">
+                                <label class="dash-label">Confirm New Password</label>
+                                <input type="password" id="confirmPasswordInput" class="dash-input" placeholder="Confirm new password">
+                            </div>
+
+                            <div style="display: flex; gap: 0.75rem;">
+                                <button onclick="submitChangePassword()" id="savePasswordBtn" class="btn-generate" style="max-width: 200px;">
+                                    Save New Password
+                                </button>
+                                <button onclick="togglePasswordForm(false)" class="btn-generate" style="max-width: 120px; background: transparent; border: 1px solid var(--border); color: var(--text-secondary);">
+                                    Cancel
+                                </button>
+                            </div>
+                        </div>
                     </div>
                 </div>
 
@@ -4959,6 +5007,118 @@
             } finally {
                 btn.disabled = false;
                 btn.innerHTML = 'Update Profile';
+            }
+        }
+
+        function togglePasswordForm(show) {
+            const container = document.getElementById('passwordResetFormContainer');
+            const triggerBtn = document.getElementById('changePasswordTriggerBtn');
+            if (show) {
+                container.classList.remove('hidden');
+                triggerBtn.classList.add('hidden');
+            } else {
+                container.classList.add('hidden');
+                triggerBtn.classList.remove('hidden');
+                // Clear fields
+                document.getElementById('currentPasswordInput').value = '';
+                document.getElementById('newPasswordInput').value = '';
+                document.getElementById('confirmPasswordInput').value = '';
+                // Reset complexity checks
+                validatePasswordStrength();
+            }
+        }
+
+        function validatePasswordStrength() {
+            const password = document.getElementById('newPasswordInput').value;
+            
+            const checks = {
+                length: password.length >= 8,
+                uppercase: /[A-Z]/.test(password),
+                lowercase: /[a-z]/.test(password),
+                number: /[0-9]/.test(password),
+                special: /[@$!%*?&]/.test(password)
+            };
+
+            const ruleElements = {
+                length: document.getElementById('rule-length'),
+                uppercase: document.getElementById('rule-uppercase'),
+                lowercase: document.getElementById('rule-lowercase'),
+                number: document.getElementById('rule-number'),
+                special: document.getElementById('rule-special')
+            };
+
+            function updateRule(elem, isValid, text) {
+                if (!elem) return;
+                if (isValid) {
+                    elem.style.color = '#10b981'; // Green
+                    elem.innerHTML = `<i class="fas fa-check-circle" style="margin-right: 6px;"></i> ${text}`;
+                } else {
+                    elem.style.color = '#ef4444'; // Red
+                    elem.innerHTML = `<i class="fas fa-times-circle" style="margin-right: 6px;"></i> ${text}`;
+                }
+            }
+
+            updateRule(ruleElements.length, checks.length, 'At least 8 characters');
+            updateRule(ruleElements.uppercase, checks.uppercase, 'At least 1 uppercase letter');
+            updateRule(ruleElements.lowercase, checks.lowercase, 'At least 1 lowercase letter');
+            updateRule(ruleElements.number, checks.number, 'At least 1 digit');
+            updateRule(ruleElements.special, checks.special, 'At least 1 special character (@, $, !, %, *, ?, &)');
+
+            return Object.values(checks).every(Boolean);
+        }
+
+        async function submitChangePassword() {
+            const currentPassword = document.getElementById('currentPasswordInput').value;
+            const newPassword = document.getElementById('newPasswordInput').value;
+            const confirmPassword = document.getElementById('confirmPasswordInput').value;
+            const saveBtn = document.getElementById('savePasswordBtn');
+
+            if (!currentPassword) {
+                showToast('Please enter your current password.', 'error');
+                return;
+            }
+
+            if (!newPassword) {
+                showToast('Please enter a new password.', 'error');
+                return;
+            }
+
+            if (!validatePasswordStrength()) {
+                showToast('Password does not meet complexity requirements.', 'error');
+                return;
+            }
+
+            if (newPassword !== confirmPassword) {
+                showToast('New password and confirmation do not match.', 'error');
+                return;
+            }
+
+            saveBtn.disabled = true;
+            const originalText = saveBtn.innerHTML;
+            saveBtn.innerHTML = '<span class="spinner"></span> Saving...';
+
+            try {
+                const res = await fetch(`${API_BASE}/admin/change-password`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        admin_id: adminId,
+                        current_password: currentPassword,
+                        new_password: newPassword
+                    })
+                });
+                const data = await res.json();
+                if (res.ok) {
+                    showToast('Password changed successfully!', 'success');
+                    togglePasswordForm(false);
+                } else {
+                    showToast(data.detail || 'Failed to change password.', 'error');
+                }
+            } catch (e) {
+                showToast('Connection error.', 'error');
+            } finally {
+                saveBtn.disabled = false;
+                saveBtn.innerHTML = originalText;
             }
         }
 
